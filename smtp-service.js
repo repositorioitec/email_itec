@@ -85,6 +85,10 @@ class SmtpService {
       return `Conexão recusada no servidor SMTP na porta ${port}.`;
     }
 
+    if (err.responseCode === 552 || /message size exceeds|too large|size limit/i.test(`${err.message || ''} ${err.response || ''}`)) {
+      return 'Não foi possível enviar o e-mail por causa do tamanho do anexo. O arquivo excede o limite aceito pelo servidor de e-mail.';
+    }
+
     if (err.response) {
       return `Servidor SMTP: ${err.response}`;
     }

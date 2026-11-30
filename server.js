@@ -1369,6 +1369,22 @@ app.delete('/api/todos/:id', (req, res) => {
   }
 });
 
+// Friendly JSON error handler (e.g. Multer attachment size limit / 413 payload too large)
+app.use((err, req, res, next) => {
+  if (!err) return next();
+  if (err.code === 'LIMIT_FILE_SIZE' || err.type === 'entity.too.large' || err.status === 413) {
+    return res.status(413).json({
+      success: false,
+      code: 'ATTACHMENT_TOO_LARGE',
+      message: 'Não foi possível enviar o e-mail por causa do tamanho do anexo. O arquivo excede o limite permitido pelo servidor.'
+    });
+  }
+  return res.status(err.status || 500).json({
+    success: false,
+    message: err.message || 'Erro interno no servidor.'
+  });
+});
+
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`=======================================================`);

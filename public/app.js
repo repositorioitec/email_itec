@@ -4695,8 +4695,27 @@
         method: 'POST',
         body: formData
       });
-      const data = await res.json();
-      if (data.success) {
+      const rawText = await res.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch (parseErr) {
+        data = null;
+      }
+
+      const combinedErr = `${data?.message || data?.error || rawText || ''}`;
+      const isTooLarge =
+        res.status === 413 ||
+        /request entity too large|payload too large|file too large|limit_file_size|message size exceeds|552\b|too large/i.test(combinedErr);
+
+      if (isTooLarge) {
+        const totalBytes = attachedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
+        const sizeInfo = totalBytes > 0 ? ` (${formatBytes(totalBytes)})` : '';
+        alert(
+          `Não foi possível enviar o e-mail por causa do tamanho do anexo${sizeInfo}.\n\n` +
+          `O(s) arquivo(s) ultrapassam o limite permitido pelo servidor. Reduza o tamanho do anexo ou envie através de um link (ex: Google Drive).`
+        );
+      } else if (data && data.success) {
         sentOk = true;
         showToast(data.message || 'Email enviado com sucesso!');
         closeCompose();
@@ -4705,10 +4724,15 @@
           loadMessages();
         }
       } else {
-        alert(data.message || 'Falha ao enviar email');
+        alert((data && (data.message || data.error)) || 'Falha ao enviar e-mail. Verifique os dados e tente novamente.');
       }
     } catch (err) {
-      alert('Erro de comunicação com o servidor: ' + err.message);
+      const errMsg = String(err?.message || '');
+      if (/request entity too large|payload too large|file too large|413/i.test(errMsg)) {
+        alert('Não foi possível enviar o e-mail por causa do tamanho do anexo.\n\nReduza o tamanho dos arquivos ou envie através de um link (ex: Google Drive).');
+      } else {
+        alert('Erro de comunicação com o servidor: ' + errMsg);
+      }
     } finally {
       elBtnSendMail.disabled = false;
       if (!sentOk && elComposeModal.style.display === 'flex') {
