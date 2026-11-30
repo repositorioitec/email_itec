@@ -1699,11 +1699,7 @@
       if (elReadName) elReadName.textContent = senderName;
       if (elReadEmail) elReadEmail.textContent = msg.from?.address ? `<${msg.from.address}>` : '';
 
-      let toStr = 'você';
-      if (Array.isArray(msg.to) && msg.to.length > 0) {
-        toStr = msg.to.map(t => escapeHtml(t.name || t.address || '')).filter(Boolean).join(', ') || 'você';
-      }
-      if (elReadRecip) elReadRecip.innerHTML = `<strong>Para:</strong> ${toStr}`;
+      renderReadingRecipients(msg);
       if (elReadDt) elReadDt.textContent = formatDate(msg.date);
 
       if (elReadBdy) {
@@ -2311,9 +2307,37 @@
     return f.includes('draft') || f.includes('rascunh');
   }
 
+  function formatRecipientListHtml(list) {
+    if (!Array.isArray(list) || list.length === 0) return '';
+    return list
+      .map(r => {
+        const name = (r?.name || '').trim();
+        const addr = (r?.address || '').trim();
+        if (name && addr && name.toLowerCase() !== addr.toLowerCase()) {
+          return `${escapeHtml(name)} &lt;${escapeHtml(addr)}&gt;`;
+        }
+        return escapeHtml(addr || name);
+      })
+      .filter(Boolean)
+      .join(', ');
+  }
+
+  function renderReadingRecipients(msg) {
+    const elReadRecip = document.getElementById('readRecipients');
+    if (!elReadRecip || !msg) return;
+    const toHtml = formatRecipientListHtml(msg.to) || 'você';
+    const ccHtml = formatRecipientListHtml(msg.cc);
+    let html = `<div class="recipients-to-row"><strong>Para:</strong> ${toHtml}</div>`;
+    if (ccHtml) {
+      html += `<div class="recipients-cc-row"><strong>Cc (Com cópia):</strong> ${ccHtml}</div>`;
+    }
+    elReadRecip.innerHTML = html;
+  }
+
   function renderReadingDetail(msg) {
     if (!msg) return;
     updateLikeButtonUI(msg);
+    renderReadingRecipients(msg);
 
     const btnEditDraft = document.getElementById('btnEditDraft');
     if (btnEditDraft) {
@@ -2397,7 +2421,8 @@
             li { margin-bottom: 2px; line-height: 1.35; }
             h1, h2, h3, h4 { margin: 8px 0 4px 0; line-height: 1.25; }
             blockquote { margin: 6px 0; padding-left: 10px; border-left: 2px solid #d1d5db; }
-            a { color: #0078d4; text-decoration: underline; }
+            a { color: #0078d4; text-decoration: underline; cursor: pointer; }
+            a:hover { color: #106ebe; }
             img { max-width: 100%; height: auto; }
             table { max-width: 100%; border-collapse: collapse; }
           </style>
@@ -2405,15 +2430,284 @@
         <body>${msg.html}</body>
         </html>
       `;
+      iframe.onload = () => {
+        try {
+          const doc = iframe.contentDocument;
+          if (doc && doc.body) {
+            linkifyAndBindHoverPreview(doc.body, iframe);
+          }
+        } catch (e) {}
+      };
       elReadBody.innerHTML = '';
       elReadBody.appendChild(iframe);
     } else {
-      elReadBody.innerHTML = `
-        <div style="font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 13.5px; line-height: 1.35; white-space: pre-wrap; padding: 10px 14px; color: #201f1e;">
-          ${escapeHtml(msg.text || '(Mensagem sem conteúdo)')}
-        </div>
-      `;
+      const plainDiv = document.createElement('div');
+      plainDiv.style.cssText = "font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 13.5px; line-height: 1.35; white-space: pre-wrap; padding: 10px 14px; color: #201f1e; word-break: break-word;";
+      plainDiv.textContent = msg.text || '(Mensagem sem conteúdo)';
+      elReadBody.innerHTML = '';
+      elReadBody.appendChild(plainDiv);
+      linkifyAndBindHoverPreview(plainDiv, null);
     }
+  }
+
+  // Auto-linkify plain URLs & Hover Preview Card for Links / Drive Attachments
+  let linkPreviewTimer = null;
+  let linkHideTimer = null;
+  let linkPreviewCardEl = null;
+  let currentPreviewUrl = '';
+
+  function getOrCreateLinkPreviewCard() {
+    if (linkPreviewCardEl && document.body.contains(linkPreviewCardEl)) return linkPreviewCardEl;
+    const card = document.createElement('div');
+    card.id = 'linkHoverPreviewCard';
+    card.className = 'link-hover-preview';
+    card.addEventListener('mouseenter', () => {
+      if (linkHideTimer) { clearTimeout(linkHideTimer); linkHideTimer = null; }
+    });
+    card.addEventListener('mouseleave', () => {
+      scheduleHideLinkPreview();
+    });
+    document.body.appendChild(card);
+    linkPreviewCardEl = card;
+    return card;
+  }
+
+  function hideLinkPreviewNow() {
+    if (linkPreviewTimer) { clearTimeout(linkPreviewTimer); linkPreviewTimer = null; }
+    if (linkHideTimer) { clearTimeout(linkHideTimer); linkHideTimer = null; }
+    currentPreviewUrl = '';
+    if (linkPreviewCardEl) linkPreviewCardEl.style.display = 'none';
+  }
+
+  function scheduleHideLinkPreview() {
+    if (linkPreviewTimer) { clearTimeout(linkPreviewTimer); linkPreviewTimer = null; }
+    if (linkHideTimer) clearTimeout(linkHideTimer);
+    linkHideTimer = setTimeout(() => {
+      hideLinkPreviewNow();
+    }, 260);
+  }
+
+  function resolveLinkPreviewInfo(rawUrl) {
+    let urlObj = null;
+    try { urlObj = new URL(rawUrl); } catch (e) { return null; }
+    const host = urlObj.hostname.toLowerCase();
+    const href = urlObj.href;
+    const pathname = urlObj.pathname;
+
+    // 1. Google Drive file: /file/d/<ID>/... or /open?id=<ID> or /uc?id=<ID>
+    if (host.includes('drive.google.com')) {
+      let fileId = '';
+      const m = pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (m) fileId = m[1];
+      else if (urlObj.searchParams.get('id')) fileId = urlObj.searchParams.get('id');
+      if (fileId) {
+        return {
+          type: 'iframe',
+          label: 'Google Drive — Visualização do anexo',
+          icon: 'fa-brands fa-google-drive',
+          previewUrl: `https://drive.google.com/file/d/${fileId}/preview`,
+          href
+        };
+      }
+    }
+
+    // 2. Google Docs / Sheets / Slides
+    if (host.includes('docs.google.com')) {
+      const m = pathname.match(/\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/);
+      if (m) {
+        return {
+          type: 'iframe',
+          label: `Google ${m[1] === 'spreadsheets' ? 'Planilhas' : m[1] === 'presentation' ? 'Apresentações' : 'Documentos'}`,
+          icon: 'fa-regular fa-file-lines',
+          previewUrl: `https://docs.google.com/${m[1]}/d/${m[2]}/preview`,
+          href
+        };
+      }
+    }
+
+    // 3. Direct Image URL
+    if (/\.(png|jpe?g|gif|webp|bmp|svg|avif)(\?.*)?$/i.test(pathname)) {
+      return {
+        type: 'image',
+        label: decodeURIComponent(pathname.split('/').pop() || host),
+        icon: 'fa-regular fa-image',
+        previewUrl: href,
+        href
+      };
+    }
+
+    // 4. Direct PDF URL
+    if (/\.pdf(\?.*)?$/i.test(pathname)) {
+      return {
+        type: 'iframe',
+        label: decodeURIComponent(pathname.split('/').pop() || 'Documento PDF'),
+        icon: 'fa-regular fa-file-pdf',
+        previewUrl: href,
+        href
+      };
+    }
+
+    // 5. YouTube link
+    if (host.includes('youtube.com') || host === 'youtu.be') {
+      const vid = host === 'youtu.be' ? pathname.slice(1) : urlObj.searchParams.get('v');
+      if (vid) {
+        return {
+          type: 'iframe',
+          label: 'YouTube — Prévia do vídeo',
+          icon: 'fa-brands fa-youtube',
+          previewUrl: `https://www.youtube.com/embed/${encodeURIComponent(vid)}`,
+          href
+        };
+      }
+    }
+
+    return {
+      type: 'link',
+      label: host,
+      icon: 'fa-solid fa-arrow-up-right-from-square',
+      previewUrl: href,
+      href
+    };
+  }
+
+  function showLinkHoverPreview(rawUrl, anchorEl, hostIframe) {
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) return;
+    if (linkHideTimer) { clearTimeout(linkHideTimer); linkHideTimer = null; }
+    if (linkPreviewTimer) clearTimeout(linkPreviewTimer);
+
+    linkPreviewTimer = setTimeout(() => {
+      const info = resolveLinkPreviewInfo(rawUrl);
+      if (!info) return;
+
+      const card = getOrCreateLinkPreviewCard();
+      if (currentPreviewUrl !== info.href || card.style.display !== 'flex') {
+        currentPreviewUrl = info.href;
+        let bodyHtml = '';
+        if (info.type === 'iframe') {
+          bodyHtml = `<iframe src="${escapeHtml(info.previewUrl)}" allow="autoplay; fullscreen" referrerpolicy="no-referrer"></iframe>`;
+        } else if (info.type === 'image') {
+          bodyHtml = `<img src="${escapeHtml(info.previewUrl)}" alt="Prévia do anexo">`;
+        } else {
+          bodyHtml = `<div class="link-hover-preview-fallback"><strong>Link externo:</strong><br>${escapeHtml(info.href)}<br><span style="font-size: 11px; opacity: 0.8;">Clique no link ou em "Abrir" para acessar em uma nova aba.</span></div>`;
+        }
+
+        card.innerHTML = `
+          <div class="link-hover-preview-header">
+            <div class="link-hover-preview-title" title="${escapeHtml(info.href)}">
+              <i class="${info.icon}" style="color: var(--ms-blue);"></i>
+              <span>${escapeHtml(info.label)}</span>
+            </div>
+            <div class="link-hover-preview-actions">
+              <a class="link-hover-open-btn" href="${escapeHtml(info.href)}" target="_blank" rel="noopener noreferrer">
+                <i class="fa-solid fa-up-right-from-square"></i> Abrir
+              </a>
+              <button type="button" class="link-hover-close-btn" title="Fechar prévia" aria-label="Fechar">
+                <i class="fa-solid fa-xmark"></i>
+              </button>
+            </div>
+          </div>
+          <div class="link-hover-preview-body">${bodyHtml}</div>
+        `;
+        const closeBtn = card.querySelector('.link-hover-close-btn');
+        if (closeBtn) closeBtn.onclick = hideLinkPreviewNow;
+      }
+
+      card.style.display = 'flex';
+
+      // Position smartly near hovered link
+      const linkRect = anchorEl.getBoundingClientRect();
+      const offsetX = hostIframe ? hostIframe.getBoundingClientRect().left : 0;
+      const offsetY = hostIframe ? hostIframe.getBoundingClientRect().top : 0;
+
+      const cardW = card.offsetWidth || 440;
+      const cardH = card.offsetHeight || 360;
+      let left = offsetX + linkRect.left;
+      let top = offsetY + linkRect.bottom + 8;
+
+      if (left + cardW > window.innerWidth - 12) {
+        left = Math.max(12, window.innerWidth - cardW - 12);
+      }
+      if (left < 12) left = 12;
+
+      if (top + cardH > window.innerHeight - 12) {
+        const aboveTop = offsetY + linkRect.top - cardH - 8;
+        top = aboveTop >= 12 ? aboveTop : Math.max(12, window.innerHeight - cardH - 12);
+      }
+
+      card.style.left = `${Math.round(left)}px`;
+      card.style.top = `${Math.round(top)}px`;
+    }, 280);
+  }
+
+  function linkifyAndBindHoverPreview(rootEl, hostIframe) {
+    if (!rootEl) return;
+    const ownerDoc = rootEl.ownerDocument || document;
+    const urlRegex = /(https?:\/\/[^\s<>"'`]+|www\.[^\s<>"'`]+)/gi;
+
+    // 1. Convert plain-text URLs into clickable <a> links without breaking existing HTML tags
+    const skipTags = new Set(['A', 'SCRIPT', 'STYLE', 'TEXTAREA', 'CODE', 'PRE']);
+    const walker = ownerDoc.createTreeWalker(rootEl, NodeFilter.SHOW_TEXT, null);
+    const textNodes = [];
+    let current;
+    while ((current = walker.nextNode())) {
+      if (!current.nodeValue || !urlRegex.test(current.nodeValue)) continue;
+      urlRegex.lastIndex = 0;
+      let p = current.parentNode;
+      let shouldSkip = false;
+      while (p && p !== rootEl.parentNode) {
+        if (skipTags.has(p.nodeName)) { shouldSkip = true; break; }
+        p = p.parentNode;
+      }
+      if (!shouldSkip) textNodes.push(current);
+    }
+
+    textNodes.forEach(node => {
+      const text = node.nodeValue;
+      urlRegex.lastIndex = 0;
+      const frag = ownerDoc.createDocumentFragment();
+      let lastIdx = 0;
+      let match;
+      while ((match = urlRegex.exec(text)) !== null) {
+        let raw = match[0];
+        let trailing = '';
+        while (raw.length > 0 && /[.,;:!?)\]]$/.test(raw)) {
+          trailing = raw.slice(-1) + trailing;
+          raw = raw.slice(0, -1);
+        }
+        if (match.index > lastIdx) {
+          frag.appendChild(ownerDoc.createTextNode(text.slice(lastIdx, match.index)));
+        }
+        const href = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+        const a = ownerDoc.createElement('a');
+        a.href = href;
+        a.textContent = raw;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        frag.appendChild(a);
+        if (trailing) {
+          frag.appendChild(ownerDoc.createTextNode(trailing));
+        }
+        lastIdx = match.index + match[0].length;
+      }
+      if (lastIdx < text.length) {
+        frag.appendChild(ownerDoc.createTextNode(text.slice(lastIdx)));
+      }
+      if (node.parentNode) node.parentNode.replaceChild(frag, node);
+    });
+
+    // 2. Ensure all links open in a new tab with 1 click & bind hover preview card
+    rootEl.querySelectorAll('a[href]').forEach(a => {
+      const href = a.getAttribute('href') || '';
+      if (!href || href.startsWith('#') || href.toLowerCase().startsWith('mailto:')) return;
+      a.setAttribute('target', '_blank');
+      a.setAttribute('rel', 'noopener noreferrer');
+      a.addEventListener('mouseenter', () => {
+        showLinkHoverPreview(a.href, a, hostIframe);
+      });
+      a.addEventListener('mouseleave', () => {
+        scheduleHideLinkPreview();
+      });
+    });
   }
 
   function updateRibbonState() {

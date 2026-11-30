@@ -606,6 +606,11 @@ class ImapService {
             toList = envelope.to.map(t => ({ name: t.name || t.address, address: t.address }));
           }
 
+          let ccList = [];
+          if (envelope.cc) {
+            ccList = envelope.cc.map(c => ({ name: c.name || c.address, address: c.address }));
+          }
+
           let hasAttachments = false;
           const checkAttachments = (structure) => {
             if (!structure) return;
@@ -629,6 +634,7 @@ class ImapService {
             subject: envelope.subject || '(Sem assunto)',
             from: fromObj,
             to: toList,
+            cc: ccList,
             date: envelope.date || message.internalDate || new Date().toISOString(),
             seen,
             flagged,
