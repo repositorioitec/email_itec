@@ -4100,7 +4100,9 @@
     return clean;
   }
 
-  function createRecipientChipManager({ containerId, inputId, hiddenId, nextFocusId, onUpdate }) {
+  let activeDraggedChip = null;
+
+  function createRecipientChipManager({ containerId, inputId, hiddenId, nextFocusId, onUpdate, enableDragBetweenFields = false }) {
     const container = document.getElementById(containerId);
     const input = document.getElementById(inputId);
     const hidden = document.getElementById(hiddenId);
@@ -4141,6 +4143,30 @@
           }
         }
       };
+
+      if (enableDragBetweenFields) {
+        el.setAttribute('draggable', 'true');
+        el.classList.add('draggable-chip');
+        el.title = (el.title ? `${el.title} • ` : '') + 'Arraste para mover entre Para e Cc';
+        el.addEventListener('dragstart', (e) => {
+          activeDraggedChip = {
+            chipId: chip.id,
+            email: chip.text,
+            sourceContainerId: containerId,
+            removeFromSource: () => removeChip(chip.id)
+          };
+          el.classList.add('dragging');
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = 'move';
+            e.dataTransfer.setData('text/plain', chip.text);
+          }
+        });
+        el.addEventListener('dragend', () => {
+          el.classList.remove('dragging');
+          activeDraggedChip = null;
+          document.querySelectorAll('.recipient-drop-target').forEach(node => node.classList.remove('recipient-drop-target'));
+        });
+      }
 
       return el;
     }
@@ -4271,6 +4297,36 @@
           input.focus();
         }
       });
+
+      if (enableDragBetweenFields) {
+        const dropZone = container.closest('.compose-field') || container;
+        dropZone.addEventListener('dragover', (e) => {
+          if (!activeDraggedChip) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+          if (activeDraggedChip.sourceContainerId !== containerId) {
+            dropZone.classList.add('recipient-drop-target');
+          }
+        });
+        dropZone.addEventListener('dragleave', (e) => {
+          if (!dropZone.contains(e.relatedTarget)) {
+            dropZone.classList.remove('recipient-drop-target');
+          }
+        });
+        dropZone.addEventListener('drop', (e) => {
+          if (!activeDraggedChip) return;
+          e.preventDefault();
+          e.stopPropagation();
+          dropZone.classList.remove('recipient-drop-target');
+          const dragged = activeDraggedChip;
+          activeDraggedChip = null;
+          if (dragged.sourceContainerId !== containerId) {
+            dragged.removeFromSource();
+            addChip(dragged.email);
+          }
+        });
+      }
     }
 
     return {
@@ -4294,13 +4350,15 @@
       containerId: 'containerComposeTo',
       inputId: 'composeToInput',
       hiddenId: 'composeTo',
-      nextFocusId: 'composeCcInput'
+      nextFocusId: 'composeCcInput',
+      enableDragBetweenFields: true
     });
     recipientManagerCc = createRecipientChipManager({
       containerId: 'containerComposeCc',
       inputId: 'composeCcInput',
       hiddenId: 'composeCc',
-      nextFocusId: 'composeSubject'
+      nextFocusId: 'composeSubject',
+      enableDragBetweenFields: true
     });
   }
 
@@ -5347,11 +5405,25 @@
       });
     });
 
+    const formatReplySubject = (subj) => {
+      const s = String(subj || '').trim();
+      return /^re\s*:/i.test(s) ? s : `Re: ${s}`;
+    };
+
     elBtnReply.onclick = () => {
       if (!selectedMessage) return;
+      const myEmail = getActiveAccountEmail();
+      const fromAddr = (selectedMessage.from?.address || '').trim();
+      let replyTo = fromAddr;
+      if (!replyTo || (myEmail && replyTo.toLowerCase() === myEmail)) {
+        const otherTo = (selectedMessage.to || [])
+          .map(t => (t?.address || '').trim())
+          .filter(a => a && (!myEmail || a.toLowerCase() !== myEmail));
+        if (otherTo.length > 0) replyTo = otherTo[0];
+      }
       openCompose({
-        to: selectedMessage.from?.address || '',
-        subject: `Re: ${selectedMessage.subject || ''}`,
+        to: replyTo,
+        subject: formatReplySubject(selectedMessage.subject),
         isReplyOrForward: true,
         body: `<br><hr><p style="color: #605e5c;">Em ${formatDate(selectedMessage.date)}, ${selectedMessage.from?.name || 'remetente'} escreveu:</p>${selectedMessage.html || selectedMessage.text || ''}`
       });
@@ -5359,11 +5431,29 @@
 
     elBtnReplyAll.onclick = () => {
       if (!selectedMessage) return;
-      const ccList = (selectedMessage.to || []).map(t => t.address).filter(a => a !== selectedMessage.from?.address).join(', ');
+      const myEmail = getActiveAccountEmail();
+      const rawAddresses = [
+        selectedMessage.from?.address,
+        ...(selectedMessage.to || []).map(t => t?.address),
+        ...(selectedMessage.cc || []).map(c => c?.address)
+      ];
+
+      const seen = new Set();
+      const allInvolved = [];
+      rawAddresses.forEach(addr => {
+        const clean = String(addr || '').trim();
+        const lower = clean.toLowerCase();
+        if (!clean || !lower.includes('@')) return;
+        if (myEmail && lower === myEmail) return; // Exclude own email
+        if (seen.has(lower)) return;
+        seen.add(lower);
+        allInvolved.push(clean);
+      });
+
       openCompose({
-        to: selectedMessage.from?.address || '',
-        cc: ccList,
-        subject: `Re: ${selectedMessage.subject || ''}`,
+        to: allInvolved.join(', '),
+        cc: '',
+        subject: formatReplySubject(selectedMessage.subject),
         isReplyOrForward: true,
         body: `<br><hr><p style="color: #605e5c;">Em ${formatDate(selectedMessage.date)}, ${selectedMessage.from?.name || 'remetente'} escreveu:</p>${selectedMessage.html || selectedMessage.text || ''}`
       });

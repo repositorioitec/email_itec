@@ -19,7 +19,7 @@ Copy-Item -Path $NodeExe -Destination (Join-Path $StageDir 'node.exe') -Force
 
 # 2. Copy application files (excluding personal config.json / .env / dist / installer)
 Write-Host "==> Copiando arquivos da aplicacao..."
-$CoreFiles = @('server.js', 'imap-service.js', 'smtp-service.js', 'package.json', 'README.md')
+$CoreFiles = @('server.js', 'imap-service.js', 'smtp-service.js', 'package.json', 'README.md', 'configurar_endereco_outlook_itec.bat')
 foreach ($f in $CoreFiles) {
   $src = Join-Path $ProjectRoot $f
   if (Test-Path $src) {
@@ -99,7 +99,7 @@ namespace OutlookWebmailInstaller
     public class InstallerForm : Form
     {
         private const string AppName = "Outlook Webmail ITEC";
-        private const string AppVersion = "4.8.6";
+        private const string AppVersion = "4.8.7";
         private readonly string InstallDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "OutlookWebmailITEC"
@@ -334,7 +334,15 @@ namespace OutlookWebmailInstaller
                 "  start \"\" /B \"%~dp0node.exe\" \"%~dp0server.js\"\r\n" +
                 "  timeout /t 2 /nobreak >nul\r\n" +
                 ")\r\n" +
-                "start \"\" \"http://localhost:4000\"\r\n";
+                "set TARGET_URL=http://localhost:4000\r\n" +
+                "powershell -NoProfile -Command \"try { Invoke-WebRequest -Uri 'http://outlook.itec/api/server-boot-id' -UseBasicParsing -TimeoutSec 1 | Out-Null; exit 0 } catch { exit 1 }\"\r\n" +
+                "if %ERRORLEVEL% EQU 0 (\r\n" +
+                "  set TARGET_URL=http://outlook.itec\r\n" +
+                ") else (\r\n" +
+                "  powershell -NoProfile -Command \"try { Invoke-WebRequest -Uri 'http://outlook.itec:4000/api/server-boot-id' -UseBasicParsing -TimeoutSec 1 | Out-Null; exit 0 } catch { exit 1 }\"\r\n" +
+                "  if %ERRORLEVEL% EQU 0 set TARGET_URL=http://outlook.itec:4000\r\n" +
+                ")\r\n" +
+                "start \"\" \"%TARGET_URL%\"\r\n";
             File.WriteAllText(launcherBat, batContent, Encoding.ASCII);
 
             string launcherVbs = Path.Combine(InstallDir, "OutlookWebmail.vbs");

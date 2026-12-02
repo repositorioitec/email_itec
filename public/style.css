@@ -5151,5 +5151,31 @@ body.dark-mode .link-hover-preview-body {
   background: #25282c;
 }
 
+/* Drag & Drop Recipient Chips between Para and Cc */
+.recipient-chip.draggable-chip {
+  cursor: grab;
+  user-select: none;
+}
+
+.recipient-chip.draggable-chip:active {
+  cursor: grabbing;
+}
+
+.recipient-chip.dragging {
+  opacity: 0.45;
+}
+
+.compose-field.recipient-drop-target {
+  background: var(--ms-blue-light);
+  outline: 2px dashed var(--ms-blue);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+body.dark-mode .compose-field.recipient-drop-target {
+  background: rgba(0, 120, 212, 0.18);
+  outline-color: #6cb4f5;
+}
+
 
 

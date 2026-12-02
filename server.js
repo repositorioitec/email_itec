@@ -1386,14 +1386,26 @@ app.use((err, req, res, next) => {
 });
 
 if (require.main === module) {
+  const http = require('http');
   app.listen(PORT, () => {
     console.log(`=======================================================`);
     console.log(` Sistema IMAP Outlook Webmail rodando na porta ${PORT} `);
-    console.log(` Acesse: http://localhost:${PORT}                      `);
+    console.log(` Acesse: http://outlook.itec (ou http://localhost:${PORT})`);
     console.log(` Servidor IMAP Alvo: ${appConfig.imap.host}:993 (SSL) `);
     console.log(` Usuário: ${appConfig.imap.user}                        `);
     console.log(`=======================================================`);
   });
+
+  // Also bind port 80 locally so http://outlook.itec works cleanly without :4000
+  if (Number(PORT) !== 80) {
+    const port80Server = http.createServer(app);
+    port80Server.on('error', () => {
+      // Port 80 unavailable (in use or restricted) — fallback gracefully to PORT (4000)
+    });
+    port80Server.listen(80, '127.0.0.1', () => {
+      console.log(` Endereço amigável ativo: http://outlook.itec`);
+    });
+  }
 }
 
 module.exports = app;
