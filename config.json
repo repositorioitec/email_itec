@@ -322,6 +322,20 @@
       }
     ]
   },
+  "outOfOfficeByUser": {
+    "clodoaldo.silva@itecensino.com.br": {
+      "enabled": true,
+      "usePeriod": true,
+      "startDate": "2026-12-02",
+      "endDate": "2026-12-02",
+      "subject": "Ausência temporária / Fora do escritório",
+      "html": "<p>Olá,</p><p>No momento estou fora do escritório e com acesso limitado ao e-mail. Assim que retornar, responderei sua mensagem o mais breve possível.</p><p>Atenciosamente,</p>",
+      "repliedSenders": {
+        "clodoaldo.itec@gmail.com": "2026-12-02"
+      },
+      "updatedAt": "2026-12-02T19:50:22.622Z"
+    }
+  },
   "layout": {
     "readingPane": "bottom"
   },

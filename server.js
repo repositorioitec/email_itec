@@ -90,6 +90,7 @@ let appConfig = {
   todosByUser: {},
   emailTemplates: [],
   messageLikes: {},
+  outOfOfficeByUser: {},
   layout: { readingPane: 'right' },
   demoModeIfDisconnected: true
 };
@@ -115,7 +116,8 @@ let appConfig = {
         calendarByUser: { ...(appConfig.calendarByUser || {}), ...(parsed.calendarByUser || {}) },
         todosByUser: { ...(appConfig.todosByUser || {}), ...(parsed.todosByUser || {}) },
         emailTemplates: Array.isArray(parsed.emailTemplates) ? parsed.emailTemplates : (appConfig.emailTemplates || []),
-        messageLikes: { ...(appConfig.messageLikes || {}), ...(parsed.messageLikes || {}) }
+        messageLikes: { ...(appConfig.messageLikes || {}), ...(parsed.messageLikes || {}) },
+        outOfOfficeByUser: { ...(appConfig.outOfOfficeByUser || {}), ...(parsed.outOfOfficeByUser || {}) }
       };
     } catch (e) {
       console.error(`Erro ao carregar ${file}:`, e.message);
@@ -797,6 +799,162 @@ app.post('/api/smtp/send', upload.array('attachments'), async (req, res) => {
     }
 
     res.json(result);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ========================
+// Out of Office (Fora do Escritório) Endpoints & Auto-Reply Engine
+// ========================
+function getLocalDateIso() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getDefaultOutOfOffice() {
+  return {
+    enabled: false,
+    usePeriod: true,
+    startDate: getLocalDateIso(),
+    endDate: getLocalDateIso(),
+    subject: 'Ausência temporária / Fora do escritório',
+    html: '<p>Olá,</p><p>No momento estou fora do escritório e com acesso limitado ao e-mail. Assim que retornar, responderei sua mensagem o mais breve possível.</p><p>Atenciosamente,</p>',
+    repliedSenders: {}
+  };
+}
+
+function isOutOfOfficeActiveNow(cfg) {
+  if (!cfg || !cfg.enabled) return false;
+  if (!cfg.usePeriod) return true;
+  const today = getLocalDateIso();
+  const start = String(cfg.startDate || '').trim();
+  const end = String(cfg.endDate || '').trim();
+  if (start && today < start) return false;
+  if (end && today > end) return false;
+  return true;
+}
+
+app.get('/api/out-of-office', (req, res) => {
+  const userKey = getActiveUserKey();
+  const saved = (appConfig.outOfOfficeByUser && appConfig.outOfOfficeByUser[userKey]) || null;
+  const cfg = { ...getDefaultOutOfOffice(), ...(saved || {}) };
+  res.json({
+    success: true,
+    config: {
+      enabled: !!cfg.enabled,
+      usePeriod: cfg.usePeriod !== false,
+      startDate: cfg.startDate || '',
+      endDate: cfg.endDate || '',
+      subject: cfg.subject || '',
+      html: cfg.html || ''
+    },
+    activeNow: isOutOfOfficeActiveNow(cfg)
+  });
+});
+
+app.post('/api/out-of-office', (req, res) => {
+  try {
+    const userKey = getActiveUserKey();
+    const { enabled = false, usePeriod = true, startDate = '', endDate = '', subject = '', html = '' } = req.body || {};
+
+    if (enabled && usePeriod && startDate && endDate && startDate > endDate) {
+      return res.status(400).json({ success: false, error: 'A data de início não pode ser maior que a data de término.' });
+    }
+    if (enabled && !String(html || '').replace(/<[^>]*>/g, '').trim()) {
+      return res.status(400).json({ success: false, error: 'Digite a mensagem de resposta automática antes de ativar.' });
+    }
+
+    appConfig.outOfOfficeByUser = appConfig.outOfOfficeByUser || {};
+    const existing = appConfig.outOfOfficeByUser[userKey] || getDefaultOutOfOffice();
+    const updated = {
+      ...existing,
+      enabled: !!enabled,
+      usePeriod: !!usePeriod,
+      startDate: String(startDate || '').trim(),
+      endDate: String(endDate || '').trim(),
+      subject: String(subject || 'Ausência temporária / Fora do escritório').trim(),
+      html: String(html || '').trim(),
+      updatedAt: new Date().toISOString()
+    };
+
+    appConfig.outOfOfficeByUser[userKey] = updated;
+    saveConfigSafe(appConfig);
+
+    res.json({
+      success: true,
+      config: {
+        enabled: updated.enabled,
+        usePeriod: updated.usePeriod,
+        startDate: updated.startDate,
+        endDate: updated.endDate,
+        subject: updated.subject,
+        html: updated.html
+      },
+      activeNow: isOutOfOfficeActiveNow(updated)
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/out-of-office/process', async (req, res) => {
+  try {
+    const userKey = getActiveUserKey();
+    const cfg = appConfig.outOfOfficeByUser && appConfig.outOfOfficeByUser[userKey];
+    if (!isOutOfOfficeActiveNow(cfg) || !imapService.hasCredentials()) {
+      return res.json({ success: true, sent: 0, activeNow: isOutOfOfficeActiveNow(cfg) });
+    }
+
+    const today = getLocalDateIso();
+    cfg.repliedSenders = cfg.repliedSenders || {};
+    const inboxData = await imapService.getMessages('INBOX', { filter: 'unread', limit: 25 });
+    const unreadMsgs = (inboxData && Array.isArray(inboxData.messages)) ? inboxData.messages : [];
+    let sent = 0;
+
+    for (const msg of unreadMsgs) {
+      const sender = String(msg.from?.address || '').trim().toLowerCase();
+      if (!sender || !sender.includes('@') || sender === userKey) continue;
+      if (/no-?reply|mailer-daemon|postmaster|bounce|do-not-reply|notifications?@/i.test(sender)) continue;
+      const subj = String(msg.subject || '');
+      if (/^(aus[eê]ncia|fora do escrit[oó]rio|out of office|auto:|👍)/i.test(subj)) continue;
+
+      // Only reply to messages received within the active period (or today)
+      const msgDateIso = msg.date ? new Date(msg.date).toISOString().slice(0, 10) : today;
+      if (cfg.usePeriod && cfg.startDate && msgDateIso < cfg.startDate) continue;
+      if (!cfg.usePeriod && msgDateIso < today) continue;
+
+      // Prevent duplicate auto-replies to the same sender on the same day
+      if (cfg.repliedSenders[sender] === today) continue;
+
+      const replySubject = cfg.subject
+        ? `${cfg.subject} (Re: ${subj || 'seu e-mail'})`
+        : `Fora do escritório: ${subj || 'seu e-mail'}`;
+      const plainText = String(cfg.html || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+
+      try {
+        const mailRes = await smtpService.sendMail({
+          to: sender,
+          subject: replySubject,
+          text: plainText,
+          html: cfg.html
+        });
+        if (mailRes && mailRes.success) {
+          cfg.repliedSenders[sender] = today;
+          sent++;
+        }
+      } catch (sendErr) {
+        console.warn('[OutOfOffice Auto-Reply Error]:', sendErr.message);
+      }
+    }
+
+    if (sent > 0) {
+      saveConfigSafe(appConfig);
+    }
+    res.json({ success: true, sent, activeNow: true });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }

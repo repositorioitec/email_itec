@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Outlook Webmail - Protocolo IMAP</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-  <link rel="stylesheet" href="style.css?v=4.8.8">
+  <link rel="stylesheet" href="style.css?v=5.0.0">
 </head>
 
 <body>
@@ -648,40 +648,50 @@
     </form>
   </div>
 
-  <!-- Settings & Signature Creator Modal -->
+  <!-- Settings & Signature Creator Modal (New Outlook Sidebar Layout) -->
   <div class="modal-overlay" id="settingsModal" style="display: none;">
-    <div class="modal-dialog">
+    <div class="modal-dialog settings-modal-dialog">
       <div class="modal-header">
-        <h3><i class="fa-solid fa-gear" style="color: var(--ms-blue); margin-right: 8px;"></i>Configurações do Outlook
-          Webmail</h3>
+        <h3><i class="fa-solid fa-gear" style="color: var(--ms-blue); margin-right: 8px;"></i>Configurações</h3>
         <button class="window-btn" id="btnCloseSettings"><i class="fa-solid fa-xmark"></i></button>
       </div>
 
-      <!-- Settings Navigation Tabs -->
-      <div class="settings-tabs">
-        <button type="button" class="settings-tab active" data-tab="tabTemplates" id="tabBtnTemplates">
-          <i class="fa-regular fa-file-lines"></i>
-          <span>Modelos de E-mail</span>
-        </button>
-        <button type="button" class="settings-tab" data-tab="tabLayout" id="tabBtnLayout">
-          <i class="fa-solid fa-table-columns"></i>
-          <span>Layout</span>
-        </button>
-        <button type="button" class="settings-tab" data-tab="tabSignature" id="tabBtnSignature">
-          <i class="fa-solid fa-signature"></i>
-          <span>Criador de Assinaturas</span>
-        </button>
-        <button type="button" class="settings-tab" data-tab="tabServer" id="tabBtnServer">
-          <i class="fa-solid fa-server"></i>
-          <span>Servidor IMAP & SMTP</span>
-        </button>
-        <button type="button" class="settings-tab" data-tab="tabBackup" id="tabBtnBackup">
-          <i class="fa-solid fa-hard-drive"></i>
-          <span>Backup</span>
-        </button>
-      </div>
+      <div class="settings-shell">
+        <!-- Left Vertical Navigation Sidebar -->
+        <aside class="settings-sidebar">
+          <div class="settings-search-box">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <input type="text" id="settingsSearchInput" placeholder="Pesquisar configurações..." autocomplete="off">
+          </div>
+          <div class="settings-tabs" id="settingsTabsNav">
+            <button type="button" class="settings-tab active" data-tab="tabTemplates" id="tabBtnTemplates" data-keywords="modelos email padrao compartilhado privado texto">
+              <i class="fa-regular fa-file-lines"></i>
+              <span>Modelos de E-mail</span>
+            </button>
+            <button type="button" class="settings-tab" data-tab="tabLayout" id="tabBtnLayout" data-keywords="layout geral painel leitura lateral inferior visualizacao">
+              <i class="fa-solid fa-table-columns"></i>
+              <span>Layout</span>
+            </button>
+            <button type="button" class="settings-tab" data-tab="tabSignature" id="tabBtnSignature" data-keywords="assinatura criador logo rodape email">
+              <i class="fa-solid fa-signature"></i>
+              <span>Assinaturas</span>
+            </button>
+            <button type="button" class="settings-tab" data-tab="tabOutOfOffice" id="tabBtnOutOfOffice" data-keywords="fora escritorio ferias ausencia resposta automatica periodo">
+              <i class="fa-solid fa-plane-departure"></i>
+              <span>Fora do Escritório</span>
+            </button>
+            <button type="button" class="settings-tab" data-tab="tabServer" id="tabBtnServer" data-keywords="servidor imap smtp contas porta roundcube gmail conexao">
+              <i class="fa-solid fa-server"></i>
+              <span>Servidor IMAP & SMTP</span>
+            </button>
+            <button type="button" class="settings-tab" data-tab="tabBackup" id="tabBtnBackup" data-keywords="backup arquivos dados exportar importar json eml">
+              <i class="fa-solid fa-hard-drive"></i>
+              <span>Backup</span>
+            </button>
+          </div>
+        </aside>
 
-      <div class="modal-body">
+        <div class="modal-body">
 
         <!-- TAB 0: Shared Email Templates (1st position) -->
         <div class="settings-tab-pane active" id="tabTemplates">
@@ -1123,7 +1133,73 @@
           <div id="backupStatusBox" class="backup-status-box" style="display: none;"></div>
         </div>
 
-      </div>
+        <!-- TAB 5: Out of Office (Fora do Escritório) -->
+        <div class="settings-tab-pane" id="tabOutOfOffice">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 10px; flex-wrap: wrap;">
+            <div>
+              <h4 style="font-size: 14px; color: var(--ms-blue); margin-bottom: 2px;">
+                <i class="fa-solid fa-plane-departure"></i> Respostas Automáticas (Fora do Escritório)
+              </h4>
+              <p style="font-size: 12px; color: var(--text-secondary);">
+                Configure uma resposta automática para quando estiver de férias ou ausente durante um período.
+              </p>
+            </div>
+            <span id="oooStatusBadge" class="ooo-status-badge off">Desativado</span>
+          </div>
+
+          <div class="ooo-card">
+            <label class="ooo-toggle-row">
+              <input type="checkbox" id="oooEnabledToggle">
+              <span><strong>Ativar respostas automáticas (Fora do escritório)</strong></span>
+            </label>
+
+            <div class="ooo-period-box">
+              <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; font-weight: 500; margin-bottom: 10px;">
+                <input type="checkbox" id="oooUsePeriodCheckbox" checked>
+                <span>Enviar respostas somente durante este período (ex: férias)</span>
+              </label>
+              <div class="form-row" id="oooPeriodFields">
+                <div class="form-group" style="flex: 1; margin-bottom: 0;">
+                  <label for="oooStartDate">Data de início:</label>
+                  <input type="date" class="form-control" id="oooStartDate">
+                </div>
+                <div class="form-group" style="flex: 1; margin-bottom: 0;">
+                  <label for="oooEndDate">Data de término:</label>
+                  <input type="date" class="form-control" id="oooEndDate">
+                </div>
+              </div>
+            </div>
+
+            <div class="form-group" style="margin-top: 12px; margin-bottom: 10px;">
+              <label for="oooSubjectInput">Assunto da resposta automática:</label>
+              <input type="text" class="form-control" id="oooSubjectInput" placeholder="Ex: Ausência temporária / Férias" maxlength="140">
+            </div>
+
+            <div class="form-group" style="margin-bottom: 12px;">
+              <label>Mensagem automática:</label>
+              <div class="template-mini-toolbar">
+                <button type="button" class="format-btn" data-ooo-cmd="bold" title="Negrito"><b>N</b></button>
+                <button type="button" class="format-btn" data-ooo-cmd="italic" title="Itálico"><i>I</i></button>
+                <button type="button" class="format-btn" data-ooo-cmd="underline" title="Sublinhado"><u>S</u></button>
+                <button type="button" class="format-btn" data-ooo-cmd="insertUnorderedList" title="Lista com marcadores"><i class="fa-solid fa-list-ul"></i></button>
+              </div>
+              <div class="template-body-editor" id="oooBodyEditor" contenteditable="true" placeholder="Ex: Olá, estarei de férias de 20/12 a 05/01. Retornarei seu contato assim que voltar..."></div>
+            </div>
+
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;">
+              <span style="font-size: 11px; color: var(--text-secondary);">
+                <i class="fa-solid fa-shield-halved"></i> Proteção anti-loop: responde no máximo 1 vez por dia para cada remetente.
+              </span>
+              <button type="button" class="action-btn primary" id="btnSaveOutOfOffice">
+                <i class="fa-solid fa-floppy-disk"></i>
+                <span>Salvar Fora do Escritório</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        </div><!-- /.modal-body -->
+      </div><!-- /.settings-shell -->
 
       <div class="modal-footer">
         <button type="button" class="action-btn" id="btnTestImap" style="display: none;">
@@ -1517,7 +1593,7 @@
   </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-  <script src="app.js?v=4.8.8"></script>
+  <script src="app.js?v=5.0.0"></script>
 </body>
 
 </html>

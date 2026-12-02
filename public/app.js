@@ -143,6 +143,7 @@
   let emailTemplates = [];
   let editingTemplateId = null;
   let messageLikesMap = {};
+  let outOfOfficeActiveNow = false;
 
   // Signature State
   let sigState = {
@@ -313,6 +314,7 @@
       loadTodos();
       loadEmailTemplates();
       loadMessageLikes();
+      loadOutOfOffice();
       startAutoSync();
     } else if (isSessionAuth && serverRestarted) {
       endUserSession('O computador/servidor foi reiniciado. Faça login novamente.');
@@ -531,6 +533,7 @@
         loadTodos();
         loadEmailTemplates();
         loadMessageLikes();
+        loadOutOfOffice();
         startAutoSync();
       } else {
         if (elLoginErrorBox) {
@@ -675,6 +678,7 @@
       loadCalendarEvents();
       loadTodos();
       loadEmailTemplates();
+      loadOutOfOffice();
       showToast(`Conta ativa: ${cleanTarget}`);
     }
 
@@ -1284,6 +1288,9 @@
 
     isBackgroundSyncing = true;
     try {
+      if (outOfOfficeActiveNow) {
+        processOutOfOfficeAutoReplies();
+      }
       const folderBefore = currentFolder;
       const prevUids = new Set(messages.map(m => String(m.uid)));
       const prevUnreadCount = messages.filter(m => !m.seen).length;
@@ -4682,6 +4689,59 @@
     });
   }
 
+  function updateOooStatusBadge(cfg, activeNow) {
+    const badge = document.getElementById('oooStatusBadge');
+    if (!badge) return;
+    if (!cfg || !cfg.enabled) {
+      badge.className = 'ooo-status-badge off';
+      badge.innerHTML = '<i class="fa-solid fa-circle" style="font-size: 7px;"></i> Desativado';
+    } else if (activeNow) {
+      badge.className = 'ooo-status-badge active';
+      badge.innerHTML = '<i class="fa-solid fa-circle-check"></i> Ativo agora';
+    } else {
+      badge.className = 'ooo-status-badge scheduled';
+      badge.innerHTML = '<i class="fa-regular fa-calendar-clock"></i> Agendado para o período';
+    }
+  }
+
+  async function loadOutOfOffice() {
+    try {
+      const res = await fetch('/api/out-of-office');
+      const data = await res.json();
+      if (!data.success || !data.config) return;
+      const cfg = data.config;
+      outOfOfficeActiveNow = !!data.activeNow;
+
+      const enabledEl = document.getElementById('oooEnabledToggle');
+      const usePeriodEl = document.getElementById('oooUsePeriodCheckbox');
+      const periodFieldsEl = document.getElementById('oooPeriodFields');
+      const startEl = document.getElementById('oooStartDate');
+      const endEl = document.getElementById('oooEndDate');
+      const subjEl = document.getElementById('oooSubjectInput');
+      const bodyEl = document.getElementById('oooBodyEditor');
+
+      if (enabledEl) enabledEl.checked = !!cfg.enabled;
+      if (usePeriodEl) usePeriodEl.checked = cfg.usePeriod !== false;
+      if (periodFieldsEl) periodFieldsEl.style.display = (cfg.usePeriod !== false) ? 'flex' : 'none';
+      if (startEl) startEl.value = cfg.startDate || getTodayDateKey();
+      if (endEl) endEl.value = cfg.endDate || getTodayDateKey();
+      if (subjEl) subjEl.value = cfg.subject || '';
+      if (bodyEl) bodyEl.innerHTML = cfg.html || '';
+
+      updateOooStatusBadge(cfg, outOfOfficeActiveNow);
+      if (outOfOfficeActiveNow) {
+        processOutOfOfficeAutoReplies();
+      }
+    } catch (e) {}
+  }
+
+  async function processOutOfOfficeAutoReplies() {
+    if (!outOfOfficeActiveNow) return;
+    try {
+      await fetch('/api/out-of-office/process', { method: 'POST' });
+    } catch (e) {}
+  }
+
   function applyEmailTemplateToCompose(templateId) {
     if (!templateId) return;
     const tpl = emailTemplates.find(t => t.id === templateId);
@@ -5799,7 +5859,78 @@
       if (tabId === 'tabTemplates') {
         loadEmailTemplates();
       }
+      if (tabId === 'tabOutOfOffice') {
+        loadOutOfOffice();
+      }
     };
+
+    // Out of Office (Fora do Escritório) Listeners
+    const oooUsePeriodCheckbox = document.getElementById('oooUsePeriodCheckbox');
+    const oooPeriodFields = document.getElementById('oooPeriodFields');
+    const oooBodyEditor = document.getElementById('oooBodyEditor');
+    const btnSaveOutOfOffice = document.getElementById('btnSaveOutOfOffice');
+
+    if (oooUsePeriodCheckbox && oooPeriodFields) {
+      oooUsePeriodCheckbox.onchange = () => {
+        oooPeriodFields.style.display = oooUsePeriodCheckbox.checked ? 'flex' : 'none';
+      };
+    }
+
+    document.querySelectorAll('[data-ooo-cmd]').forEach(btn => {
+      btn.onclick = () => {
+        if (oooBodyEditor) oooBodyEditor.focus();
+        document.execCommand(btn.getAttribute('data-ooo-cmd'), false, null);
+      };
+    });
+
+    if (btnSaveOutOfOffice) {
+      btnSaveOutOfOffice.onclick = async () => {
+        const enabled = !!document.getElementById('oooEnabledToggle')?.checked;
+        const usePeriod = !!document.getElementById('oooUsePeriodCheckbox')?.checked;
+        const startDate = (document.getElementById('oooStartDate')?.value || '').trim();
+        const endDate = (document.getElementById('oooEndDate')?.value || '').trim();
+        const subject = (document.getElementById('oooSubjectInput')?.value || '').trim();
+        const html = (oooBodyEditor?.innerHTML || '').trim();
+
+        if (enabled && usePeriod && startDate && endDate && startDate > endDate) {
+          showToast('A data de início não pode ser maior que a data de término.');
+          return;
+        }
+        if (enabled && !(oooBodyEditor?.innerText || '').trim()) {
+          showToast('Digite a mensagem de resposta automática antes de ativar.');
+          oooBodyEditor?.focus();
+          return;
+        }
+
+        btnSaveOutOfOffice.disabled = true;
+        try {
+          const res = await fetch('/api/out-of-office', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled, usePeriod, startDate, endDate, subject, html })
+          });
+          const data = await res.json();
+          if (data.success) {
+            outOfOfficeActiveNow = !!data.activeNow;
+            updateOooStatusBadge(data.config, outOfOfficeActiveNow);
+            if (outOfOfficeActiveNow) {
+              processOutOfOfficeAutoReplies();
+              showToast('Fora do Escritório ativado! Respostas automáticas em execução.');
+            } else if (enabled) {
+              showToast('Fora do Escritório agendado para o período selecionado!');
+            } else {
+              showToast('Fora do Escritório desativado e salvo.');
+            }
+          } else {
+            showToast(data.error || 'Erro ao salvar configuração.');
+          }
+        } catch (err) {
+          showToast('Erro ao salvar Fora do Escritório: ' + err.message);
+        } finally {
+          btnSaveOutOfOffice.disabled = false;
+        }
+      };
+    }
 
     // Compose Optional Template Selector
     const composeTemplateSelect = document.getElementById('composeTemplateSelect');
@@ -6082,6 +6213,21 @@
       };
     }
 
+    // Settings Sidebar Search Filter
+    const settingsSearchInput = document.getElementById('settingsSearchInput');
+    if (settingsSearchInput) {
+      settingsSearchInput.addEventListener('input', () => {
+        const q = (settingsSearchInput.value || '').trim().toLowerCase()
+          .normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        document.querySelectorAll('#settingsTabsNav .settings-tab').forEach(tabBtn => {
+          const text = (tabBtn.textContent || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+          const kw = (tabBtn.getAttribute('data-keywords') || '').toLowerCase();
+          const match = !q || text.includes(q) || kw.includes(q);
+          tabBtn.style.display = match ? 'flex' : 'none';
+        });
+      });
+    }
+
     document.querySelectorAll('.settings-tab').forEach(tabBtn => {
       tabBtn.onclick = () => {
         const targetTab = tabBtn.getAttribute('data-tab');
@@ -6232,6 +6378,11 @@
       populateSignatureBuilderUI();
       elTestResultBox.style.display = 'none';
       elSettingsModal.style.display = 'flex';
+      const sSearch = document.getElementById('settingsSearchInput');
+      if (sSearch) {
+        sSearch.value = '';
+        document.querySelectorAll('#settingsTabsNav .settings-tab').forEach(t => { t.style.display = 'flex'; });
+      }
       switchSettingsTab('tabTemplates');
     };
     if (elBtnOpenSettings) elBtnOpenSettings.onclick = openSettings;
