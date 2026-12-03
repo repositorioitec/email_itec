@@ -20,22 +20,10 @@ class SmtpService {
   }
 
   persistPort(port) {
-    try {
-      this.config.smtp = this.config.smtp || {};
-      this.config.smtp.port = String(port);
-      this.config.smtp.secure = (port === 465);
-
-      if (fs.existsSync(CONFIG_FILE)) {
-        const current = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-        current.smtp = current.smtp || {};
-        current.smtp.port = String(port);
-        current.smtp.secure = (port === 465);
-        fs.writeFileSync(CONFIG_FILE, JSON.stringify(current, null, 2), 'utf8');
-        console.log(`[SMTP] Porta ${port} persistida com sucesso em config.json`);
-      }
-    } catch (e) {
-      console.warn('[SMTP] Aviso ao salvar porta:', e.message);
-    }
+    // Keep port preference only on this request's isolated SmtpService instance (never mutate global config.json)
+    this.config.smtp = this.config.smtp || {};
+    this.config.smtp.port = String(port);
+    this.config.smtp.secure = (port === 465);
   }
 
   createTransporter(port = 465) {
@@ -157,12 +145,9 @@ class SmtpService {
 
   async sendMail({ to, cc, bcc, subject, text, html, attachments = [] }) {
     if (!this.config.smtp || !this.config.smtp.host || !this.config.smtp.user || !this.config.smtp.password) {
-      console.log('[SMTP Demo] Modo demonstração ativo.');
       return {
-        success: true,
-        messageId: 'mock-' + Date.now(),
-        isDemo: true,
-        message: 'Email enviado com sucesso (Modo Demonstração).'
+        success: false,
+        message: 'Sessão SMTP não autenticada. Faça login novamente com seu e-mail e senha.'
       };
     }
 
@@ -170,9 +155,11 @@ class SmtpService {
     const portsToTry = initialPort === 465 ? [465, 587] : [587, 465];
 
     const cleanRecipients = (val) => val ? String(val).replace(/;/g, ',').trim() : undefined;
+    const senderEmail = this.config.smtp.user.trim();
+    const senderDisplayName = (this.config.signature?.fullName || senderEmail.split('@')[0] || senderEmail).replace(/"/g, '');
 
     const mailOptions = {
-      from: `"${this.config.smtp?.user?.split('@')[0] || 'Clodoaldo Silva'}" <${this.config.smtp?.user}>`,
+      from: `"${senderDisplayName}" <${senderEmail}>`,
       to: cleanRecipients(to),
       cc: cleanRecipients(cc),
       bcc: cleanRecipients(bcc),

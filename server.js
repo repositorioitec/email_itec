@@ -3,6 +3,7 @@ const cors = require('cors');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const multer = require('multer');
 
 process.on('uncaughtException', (err) => {
@@ -91,6 +92,7 @@ let appConfig = {
   emailTemplates: [],
   messageLikes: {},
   outOfOfficeByUser: {},
+  layoutByUser: {},
   layout: { readingPane: 'right' },
   demoModeIfDisconnected: true
 };
@@ -117,7 +119,8 @@ let appConfig = {
         todosByUser: { ...(appConfig.todosByUser || {}), ...(parsed.todosByUser || {}) },
         emailTemplates: Array.isArray(parsed.emailTemplates) ? parsed.emailTemplates : (appConfig.emailTemplates || []),
         messageLikes: { ...(appConfig.messageLikes || {}), ...(parsed.messageLikes || {}) },
-        outOfOfficeByUser: { ...(appConfig.outOfOfficeByUser || {}), ...(parsed.outOfOfficeByUser || {}) }
+        outOfOfficeByUser: { ...(appConfig.outOfOfficeByUser || {}), ...(parsed.outOfOfficeByUser || {}) },
+        layoutByUser: { ...(appConfig.layoutByUser || {}), ...(parsed.layoutByUser || {}) }
       };
     } catch (e) {
       console.error(`Erro ao carregar ${file}:`, e.message);
@@ -125,8 +128,56 @@ let appConfig = {
   }
 });
 
-const imapService = new ImapService(appConfig);
-const smtpService = new SmtpService(appConfig);
+// Per-user isolated ImapService pool (prevents cross-user credential/socket leakage)
+const imapServicePool = new Map();
+
+function getUserSignature(email) {
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!cleanEmail) return null;
+  appConfig.signaturesByUser = appConfig.signaturesByUser || {};
+  if (appConfig.signaturesByUser[cleanEmail]) {
+    return appConfig.signaturesByUser[cleanEmail];
+  }
+  const namePart = cleanEmail.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+  return {
+    enabled: true,
+    autoNewMail: true,
+    autoReplyForward: true,
+    template: 'executive',
+    themeColor: '#0078d4',
+    fullName: namePart,
+    jobTitle: '',
+    company: 'ITEC Ensino - Volta Redonda',
+    phone: '',
+    email: cleanEmail,
+    website: 'www.itecensino.com.br',
+    logoDataUrl: '',
+    html: `<div style="font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 13px; color: #323130; border-left: 3px solid #0078d4; padding-left: 12px; margin-top: 12px;"><div style="font-size: 15px; font-weight: 700; color: #0078d4;">${namePart}</div><div style="font-size: 12px; font-weight: 600; color: #605e5c;">ITEC Ensino - Volta Redonda</div><div style="margin-top: 4px; font-size: 12px; color: #323130;">✉️ <a href="mailto:${cleanEmail}" style="color: #0078d4; text-decoration: none;">${cleanEmail}</a> &nbsp;|&nbsp; 🌐 www.itecensino.com.br</div></div>`
+  };
+}
+
+function getImapServiceForAuth(auth, userConfig) {
+  const passHash = crypto.createHash('sha256').update(String(auth.password || '')).digest('hex').slice(0, 16);
+  const poolKey = `${auth.user}|${auth.imapHost}|${auth.imapPort}|${passHash}`;
+  let svc = imapServicePool.get(poolKey);
+  if (!svc) {
+    // Keep pool bounded
+    if (imapServicePool.size >= 40) {
+      const oldestKey = imapServicePool.keys().next().value;
+      const oldestSvc = imapServicePool.get(oldestKey);
+      if (oldestSvc && oldestSvc.activeClient) {
+        try { oldestSvc.activeClient.logout(); } catch (e) {}
+      }
+      imapServicePool.delete(oldestKey);
+    }
+    svc = new ImapService(userConfig);
+    imapServicePool.set(poolKey, svc);
+  } else {
+    // Keep signature up-to-date without resetting active socket
+    svc.config.signature = userConfig.signature;
+  }
+  return svc;
+}
 
 // ── Server Boot ID ─────────────────────────────────────────────────────────────
 // Generated once per process start. The browser compares this value to detect
@@ -177,10 +228,13 @@ function resolveServerForEmail(email, custom = {}) {
   return { imapHost, imapPort, smtpHost, smtpPort, stripSpaces };
 }
 
-// Stateless Session Middleware (restores active account credentials per request)
-app.use((req, res, next) => {
+// Strict Per-Request Authentication & Isolation Middleware
+// Every protected /api/* request MUST carry its own authenticated credentials in headers.
+// Global appConfig.imap / appConfig.smtp are NEVER mutated per request, eliminating cross-user leaks.
+app.use('/api', (req, res, next) => {
   const hdrUser = req.headers['x-imap-user'];
   const hdrPassB64 = req.headers['x-imap-pass'];
+
   if (hdrUser && hdrPassB64) {
     try {
       const cleanUser = String(hdrUser).trim().toLowerCase();
@@ -193,28 +247,56 @@ app.use((req, res, next) => {
       let decodedPass = Buffer.from(String(hdrPassB64), 'base64').toString('utf8');
       if (srv.stripSpaces) decodedPass = decodedPass.replace(/\s+/g, '');
 
-      const changed =
-        appConfig.imap.user !== cleanUser ||
-        appConfig.imap.password !== decodedPass ||
-        appConfig.imap.host !== srv.imapHost ||
-        String(appConfig.imap.port) !== String(srv.imapPort) ||
-        appConfig.smtp.host !== srv.smtpHost ||
-        String(appConfig.smtp.port) !== String(srv.smtpPort);
-
-      if (cleanUser && decodedPass && changed) {
-        appConfig.imap.user = cleanUser;
-        appConfig.imap.password = decodedPass;
-        appConfig.imap.host = srv.imapHost;
-        appConfig.imap.port = srv.imapPort;
-        appConfig.smtp.user = cleanUser;
-        appConfig.smtp.password = decodedPass;
-        appConfig.smtp.host = srv.smtpHost;
-        appConfig.smtp.port = srv.smtpPort;
-        imapService.updateConfig(appConfig);
-        smtpService.updateConfig(appConfig);
+      if (cleanUser && decodedPass) {
+        req.auth = {
+          user: cleanUser,
+          password: decodedPass,
+          imapHost: srv.imapHost,
+          imapPort: srv.imapPort,
+          smtpHost: srv.smtpHost,
+          smtpPort: srv.smtpPort
+        };
+        req.userConfig = {
+          imap: {
+            host: srv.imapHost,
+            port: srv.imapPort,
+            secure: String(srv.imapPort) === '993',
+            user: cleanUser,
+            password: decodedPass
+          },
+          smtp: {
+            host: srv.smtpHost,
+            port: srv.smtpPort,
+            secure: String(srv.smtpPort) === '465',
+            user: cleanUser,
+            password: decodedPass
+          },
+          signature: getUserSignature(cleanUser)
+        };
+        req.imapService = getImapServiceForAuth(req.auth, req.userConfig);
+        req.smtpService = new SmtpService(req.userConfig);
       }
     } catch (e) {}
   }
+
+  // Public routes allowed before authentication
+  const reqPath = req.path || '';
+  const isPublic =
+    reqPath === '/server-boot-id' ||
+    reqPath === '/auth/login' ||
+    reqPath === '/auth/verify-account' ||
+    reqPath === '/auth/saved-email' ||
+    (reqPath === '/config' && req.method === 'GET');
+
+  if (!isPublic && !req.auth) {
+    return res.status(401).json({
+      success: false,
+      code: 'UNAUTHENTICATED',
+      error: 'Sessão não autenticada. Faça login novamente com seu e-mail e senha.',
+      message: 'Sessão não autenticada. Faça login novamente com seu e-mail e senha.'
+    });
+  }
+
   next();
 });
 
@@ -343,19 +425,7 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    // Update active credentials & resolved server host/port
-    appConfig.imap.host = srv.imapHost;
-    appConfig.imap.port = srv.imapPort;
-    appConfig.imap.secure = String(srv.imapPort) === '993';
-    appConfig.imap.user = email;
-    appConfig.imap.password = password;
-    appConfig.smtp.host = srv.smtpHost;
-    appConfig.smtp.port = srv.smtpPort;
-    appConfig.smtp.secure = String(srv.smtpPort) === '465';
-    appConfig.smtp.user = email;
-    appConfig.smtp.password = password;
-
-    // Save email to savedEmails list
+    // Save email to savedEmails list (NEVER overwrite global appConfig.imap/smtp credentials!)
     if (!Array.isArray(appConfig.savedEmails)) {
       appConfig.savedEmails = [];
     }
@@ -363,24 +433,12 @@ app.post('/api/auth/login', async (req, res) => {
       appConfig.savedEmails = [email, ...appConfig.savedEmails.filter(e => e.toLowerCase() !== email)];
     }
 
-    // Load user-specific signature if available, or adapt default
+    // Load or initialize user-specific signature strictly for this authenticated email
     appConfig.signaturesByUser = appConfig.signaturesByUser || {};
-    if (appConfig.signaturesByUser[email]) {
-      appConfig.signature = appConfig.signaturesByUser[email];
-    } else if (email !== 'clodoaldo.silva@itecensino.com.br') {
-      const namePart = email.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
-      appConfig.signature = {
-        ...appConfig.signature,
-        fullName: namePart,
-        email: email,
-        html: `<div style="font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 13px; color: #323130; border-left: 3px solid #0078d4; padding-left: 12px; margin-top: 12px;"><div style="font-size: 15px; font-weight: 700; color: #0078d4;">${namePart}</div><div style="font-size: 12px; font-weight: 600; color: #605e5c;">ITEC Ensino - Volta Redonda</div><div style="margin-top: 4px; font-size: 12px; color: #323130;">✉️ <a href="mailto:${email}" style="color: #0078d4; text-decoration: none;">${email}</a> &nbsp;|&nbsp; 🌐 www.itecensino.com.br</div></div>`
-      };
-      appConfig.signaturesByUser[email] = appConfig.signature;
-    }
+    const userSig = getUserSignature(email);
+    appConfig.signaturesByUser[email] = userSig;
 
     saveConfigSafe(appConfig);
-    imapService.updateConfig(appConfig);
-    smtpService.updateConfig(appConfig);
 
     res.json({
       success: true,
@@ -390,7 +448,7 @@ app.post('/api/auth/login', async (req, res) => {
       smtpHost: srv.smtpHost === DEFAULT_SMTP_HOST ? '' : srv.smtpHost,
       smtpPort: String(srv.smtpPort) === String(DEFAULT_SMTP_PORT) ? '' : String(srv.smtpPort),
       savedEmails: appConfig.savedEmails,
-      signature: appConfig.signature
+      signature: userSig
     });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Erro ao autenticar: ' + err.message });
@@ -409,113 +467,116 @@ app.delete('/api/auth/saved-email', (req, res) => {
   }
 });
 
-// Get config
+// Get config (strictly scoped to the authenticated user; public response exposes ZERO credentials)
 app.get('/api/config', (req, res) => {
+  if (!req.auth) {
+    return res.json({
+      authenticated: false,
+      imap: { host: DEFAULT_IMAP_HOST, port: DEFAULT_IMAP_PORT, secure: true, user: '', hasPassword: false },
+      smtp: { host: DEFAULT_SMTP_HOST, port: DEFAULT_SMTP_PORT, secure: false, user: '', hasPassword: false },
+      signature: null,
+      layout: { readingPane: 'right' },
+      savedEmails: appConfig.savedEmails || []
+    });
+  }
+
+  const userKey = req.auth.user;
+  const userSig = getUserSignature(userKey);
+  const userLayout = (appConfig.layoutByUser && appConfig.layoutByUser[userKey]) || appConfig.layout || { readingPane: 'right' };
+
   res.json({
+    authenticated: true,
     imap: {
-      host: appConfig.imap.host,
-      port: appConfig.imap.port,
-      secure: appConfig.imap.secure,
-      user: appConfig.imap.user,
-      hasPassword: !!appConfig.imap.password
+      host: req.auth.imapHost,
+      port: req.auth.imapPort,
+      secure: String(req.auth.imapPort) === '993',
+      user: req.auth.user,
+      hasPassword: !!req.auth.password
     },
     smtp: {
-      host: appConfig.smtp.host,
-      port: appConfig.smtp.port,
-      secure: appConfig.smtp.secure,
-      user: appConfig.smtp.user,
-      hasPassword: !!appConfig.smtp.password
+      host: req.auth.smtpHost,
+      port: req.auth.smtpPort,
+      secure: String(req.auth.smtpPort) === '465',
+      user: req.auth.user,
+      hasPassword: !!req.auth.password
     },
-    signature: appConfig.signature,
-    layout: appConfig.layout || { readingPane: 'right' },
+    signature: userSig,
+    layout: userLayout,
     savedEmails: appConfig.savedEmails || []
   });
 });
 
-// Save config
+// Save config (strictly per authenticated user — NEVER mutates global credentials)
 app.post('/api/config', (req, res) => {
   try {
-    const { imap, smtp, signature, layout } = req.body;
-    if (imap) {
-      appConfig.imap = {
-        ...appConfig.imap,
-        ...imap,
-        password: imap.password !== undefined && imap.password !== '' ? imap.password : appConfig.imap.password
-      };
-    }
-    if (smtp) {
-      appConfig.smtp = {
-        ...appConfig.smtp,
-        ...smtp,
-        password: smtp.password !== undefined && smtp.password !== '' ? smtp.password : appConfig.smtp.password
-      };
-    }
+    const userKey = req.auth.user;
+    const { signature, layout } = req.body || {};
+    let savedSig = getUserSignature(userKey);
+    let savedLayout = (appConfig.layoutByUser && appConfig.layoutByUser[userKey]) || { readingPane: 'right' };
+
     if (signature) {
-      appConfig.signature = {
-        ...appConfig.signature,
+      appConfig.signaturesByUser = appConfig.signaturesByUser || {};
+      savedSig = {
+        ...savedSig,
         ...signature
       };
-      if (appConfig.imap.user) {
-        appConfig.signaturesByUser = appConfig.signaturesByUser || {};
-        appConfig.signaturesByUser[appConfig.imap.user.toLowerCase()] = appConfig.signature;
-      }
+      appConfig.signaturesByUser[userKey] = savedSig;
     }
     if (layout) {
-      appConfig.layout = {
-        ...(appConfig.layout || { readingPane: 'right' }),
+      appConfig.layoutByUser = appConfig.layoutByUser || {};
+      savedLayout = {
+        ...savedLayout,
         ...layout
       };
+      appConfig.layoutByUser[userKey] = savedLayout;
     }
 
     saveConfigSafe(appConfig);
-    imapService.updateConfig(appConfig);
-    smtpService.updateConfig(appConfig);
-
-    res.json({ success: true, message: 'Configurações salvas com sucesso!', signature: appConfig.signature, layout: appConfig.layout });
+    res.json({ success: true, message: 'Configurações salvas com sucesso!', signature: savedSig, layout: savedLayout });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Test IMAP Connection
+// Test IMAP Connection (scoped to authenticated user or explicit test payload)
 app.post('/api/imap/test', async (req, res) => {
   if (req.body && req.body.imap) {
     const tempConfig = {
-      ...appConfig,
       imap: {
-        ...appConfig.imap,
-        ...req.body.imap
+        ...req.userConfig.imap,
+        ...req.body.imap,
+        password: (req.body.imap.password !== undefined && req.body.imap.password !== '') ? req.body.imap.password : req.userConfig.imap.password
       }
     };
     const testService = new ImapService(tempConfig);
     const result = await testService.testConnection();
     return res.json(result);
   }
-  const result = await imapService.testConnection();
+  const result = await req.imapService.testConnection();
   res.json(result);
 });
 
-// Test SMTP Connection
+// Test SMTP Connection (scoped to authenticated user or explicit test payload)
 app.post('/api/smtp/test', async (req, res) => {
   if (req.body && req.body.smtp) {
     const tempConfig = {
-      ...appConfig,
       smtp: {
-        ...appConfig.smtp,
-        ...req.body.smtp
+        ...req.userConfig.smtp,
+        ...req.body.smtp,
+        password: (req.body.smtp.password !== undefined && req.body.smtp.password !== '') ? req.body.smtp.password : req.userConfig.smtp.password
       }
     };
-    const result = await smtpService.testConnection(tempConfig);
+    const result = await req.smtpService.testConnection(tempConfig);
     return res.json(result);
   }
-  const result = await smtpService.testConnection();
+  const result = await req.smtpService.testConnection();
   res.json(result);
 });
 
 // Get folders
 app.get('/api/imap/folders', async (req, res) => {
   try {
-    const folders = await imapService.getFolders();
+    const folders = await req.imapService.getFolders();
     res.json({ success: true, folders });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -526,8 +587,8 @@ app.get('/api/imap/folders', async (req, res) => {
 app.post('/api/imap/folders', async (req, res) => {
   try {
     const { name, parentPath = '' } = req.body || {};
-    const folder = await imapService.createFolder(name, parentPath);
-    const folders = await imapService.getFolders();
+    const folder = await req.imapService.createFolder(name, parentPath);
+    const folders = await req.imapService.getFolders();
     res.json({ success: true, folder, folders });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -538,8 +599,8 @@ app.post('/api/imap/folders', async (req, res) => {
 app.delete('/api/imap/folders', async (req, res) => {
   try {
     const { path: folderPath } = req.body || {};
-    await imapService.deleteFolder(folderPath);
-    const folders = await imapService.getFolders();
+    await req.imapService.deleteFolder(folderPath);
+    const folders = await req.imapService.getFolders();
     res.json({ success: true, folders });
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });
@@ -550,7 +611,7 @@ app.delete('/api/imap/folders', async (req, res) => {
 app.post('/api/backup/export', async (req, res) => {
   try {
     const { folderPath = '__ALL__', limitPerFolder = 0 } = req.body || {};
-    const backupData = await imapService.exportBackup({ folderPath, limitPerFolder });
+    const backupData = await req.imapService.exportBackup({ folderPath, limitPerFolder });
     const now = new Date();
     const pad = (n) => String(n).padStart(2, '0');
     const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}`;
@@ -616,8 +677,8 @@ app.post('/api/backup/import', backupUpload.array('files', 200), async (req, res
       return res.status(400).json({ success: false, error: 'Nenhuma mensagem válida (.json ou .eml) encontrada nos arquivos enviados.' });
     }
 
-    const result = await imapService.importBackup({ messagesToImport, targetFolder });
-    const folders = await imapService.getFolders();
+    const result = await req.imapService.importBackup({ messagesToImport, targetFolder });
+    const folders = await req.imapService.getFolders();
     res.json({ success: true, ...result, folders });
   } catch (err) {
     console.error('[API /api/backup/import] Erro:', err);
@@ -634,7 +695,7 @@ app.get('/api/imap/messages', async (req, res) => {
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit, 10) || 50;
 
-    const result = await imapService.getMessages(folder, { search, filter, page, limit });
+    const result = await req.imapService.getMessages(folder, { search, filter, page, limit });
     res.json({ success: true, ...result });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -647,7 +708,7 @@ app.get('/api/imap/message/:uid', async (req, res) => {
     const folder = req.query.folder || 'INBOX';
     const uid = req.params.uid;
     console.log(`[API /api/imap/message] Buscando mensagem UID: ${uid} (pasta: ${folder})`);
-    const message = await imapService.getMessageDetail(folder, uid);
+    const message = await req.imapService.getMessageDetail(folder, uid);
     if (!message) {
       console.warn(`[API /api/imap/message] Mensagem UID: ${uid} não encontrada`);
       return res.status(404).json({ success: false, error: 'Mensagem não encontrada' });
@@ -667,7 +728,7 @@ app.get('/api/imap/attachment/:uid/:partId', async (req, res) => {
     const partId = req.params.partId;
     const isDownload = req.query.download === '1' || req.query.download === 'true';
 
-    const att = await imapService.getAttachment(folder, uid, partId);
+    const att = await req.imapService.getAttachment(folder, uid, partId);
     if (!att || !att.content) {
       return res.status(404).json({ success: false, error: 'Anexo não encontrado' });
     }
@@ -688,7 +749,7 @@ app.get('/api/imap/attachment/:uid/:partId', async (req, res) => {
 app.post('/api/imap/flags', async (req, res) => {
   try {
     const { folder = 'INBOX', uid, seen, flagged } = req.body;
-    const result = await imapService.setFlags(folder, uid, { seen, flagged });
+    const result = await req.imapService.setFlags(folder, uid, { seen, flagged });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -699,7 +760,7 @@ app.post('/api/imap/flags', async (req, res) => {
 app.post('/api/imap/move', async (req, res) => {
   try {
     const { fromFolder = 'INBOX', toFolder, uid } = req.body;
-    const result = await imapService.moveMessage(fromFolder, toFolder, uid);
+    const result = await req.imapService.moveMessage(fromFolder, toFolder, uid);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -711,7 +772,7 @@ app.delete('/api/imap/message/:uid', async (req, res) => {
   try {
     const folder = req.query.folder || 'INBOX';
     const uid = req.params.uid;
-    const result = await imapService.deleteMessage(folder, uid);
+    const result = await req.imapService.deleteMessage(folder, uid);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -722,7 +783,7 @@ app.delete('/api/imap/message/:uid', async (req, res) => {
 app.post('/api/imap/bulk-delete', async (req, res) => {
   try {
     const { folder = 'INBOX', uids = [] } = req.body;
-    const result = await imapService.deleteMessages(folder, uids);
+    const result = await req.imapService.deleteMessages(folder, uids);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -733,7 +794,7 @@ app.post('/api/imap/bulk-delete', async (req, res) => {
 app.post('/api/imap/bulk-flags', async (req, res) => {
   try {
     const { folder = 'INBOX', uids = [], seen, flagged } = req.body;
-    const result = await imapService.setFlagsBulk(folder, uids, { seen, flagged });
+    const result = await req.imapService.setFlagsBulk(folder, uids, { seen, flagged });
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -747,7 +808,7 @@ app.post('/api/imap/draft', upload.array('attachments'), async (req, res) => {
     to = String(to || '').replace(/;/g, ',').trim();
     cc = String(cc || '').replace(/;/g, ',').trim();
     const attachments = req.files || [];
-    const result = await imapService.saveDraftMessage({
+    const result = await req.imapService.saveDraftMessage({
       to,
       cc,
       subject,
@@ -765,7 +826,7 @@ app.post('/api/imap/draft', upload.array('attachments'), async (req, res) => {
 // Remove a temporary draft by UID
 app.delete('/api/imap/draft/:uid', async (req, res) => {
   try {
-    const result = await imapService.removeDraftByUid(req.params.uid);
+    const result = await req.imapService.removeDraftByUid(req.params.uid);
     res.json(result);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -781,7 +842,7 @@ app.post('/api/smtp/send', upload.array('attachments'), async (req, res) => {
     bcc = String(bcc || '').replace(/;/g, ',').trim();
     const attachments = req.files || [];
 
-    const result = await smtpService.sendMail({
+    const result = await req.smtpService.sendMail({
       to,
       cc,
       bcc,
@@ -791,11 +852,11 @@ app.post('/api/smtp/send', upload.array('attachments'), async (req, res) => {
       attachments
     });
 
-    if (result.success && imapService.hasCredentials()) {
-      await imapService.appendSentMessage({ to, cc, bcc, subject, text, html, attachments }).catch(() => {});
+    if (result.success && req.imapService.hasCredentials()) {
+      await req.imapService.appendSentMessage({ to, cc, bcc, subject, text, html, attachments }).catch(() => {});
     }
     if (result.success && draftUid) {
-      imapService.removeDraftByUid(draftUid).catch(() => {});
+      req.imapService.removeDraftByUid(draftUid).catch(() => {});
     }
 
     res.json(result);
@@ -839,7 +900,7 @@ function isOutOfOfficeActiveNow(cfg) {
 }
 
 app.get('/api/out-of-office', (req, res) => {
-  const userKey = getActiveUserKey();
+  const userKey = getActiveUserKey(req);
   const saved = (appConfig.outOfOfficeByUser && appConfig.outOfOfficeByUser[userKey]) || null;
   const cfg = { ...getDefaultOutOfOffice(), ...(saved || {}) };
   res.json({
@@ -858,7 +919,7 @@ app.get('/api/out-of-office', (req, res) => {
 
 app.post('/api/out-of-office', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const { enabled = false, usePeriod = true, startDate = '', endDate = '', subject = '', html = '' } = req.body || {};
 
     if (enabled && usePeriod && startDate && endDate && startDate > endDate) {
@@ -903,15 +964,15 @@ app.post('/api/out-of-office', (req, res) => {
 
 app.post('/api/out-of-office/process', async (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const cfg = appConfig.outOfOfficeByUser && appConfig.outOfOfficeByUser[userKey];
-    if (!isOutOfOfficeActiveNow(cfg) || !imapService.hasCredentials()) {
+    if (!isOutOfOfficeActiveNow(cfg) || !req.imapService.hasCredentials()) {
       return res.json({ success: true, sent: 0, activeNow: isOutOfOfficeActiveNow(cfg) });
     }
 
     const today = getLocalDateIso();
     cfg.repliedSenders = cfg.repliedSenders || {};
-    const inboxData = await imapService.getMessages('INBOX', { filter: 'unread', limit: 25 });
+    const inboxData = await req.imapService.getMessages('INBOX', { filter: 'unread', limit: 25 });
     const unreadMsgs = (inboxData && Array.isArray(inboxData.messages)) ? inboxData.messages : [];
     let sent = 0;
 
@@ -936,7 +997,7 @@ app.post('/api/out-of-office/process', async (req, res) => {
       const plainText = String(cfg.html || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 
       try {
-        const mailRes = await smtpService.sendMail({
+        const mailRes = await req.smtpService.sendMail({
           to: sender,
           subject: replySubject,
           text: plainText,
@@ -978,7 +1039,7 @@ app.get('/api/messages/likes', (req, res) => {
 
 app.post('/api/messages/like', async (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const { fromEmail = '', fromName = '', subject = '', uid, folder = 'INBOX' } = req.body || {};
     const senderEmail = String(fromEmail || '').trim().toLowerCase();
     const cleanSubject = String(subject || '(Sem assunto)').trim();
@@ -1013,8 +1074,8 @@ app.post('/api/messages/like', async (req, res) => {
       const nowFormatted = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 
       // Mark message as read in IMAP (non-blocking)
-      if (uid && imapService.hasCredentials()) {
-        imapService.setFlags(folder, uid, { seen: true }).catch(() => {});
+      if (uid && req.imapService.hasCredentials()) {
+        req.imapService.setFlags(folder, uid, { seen: true }).catch(() => {});
       }
 
       // Notify sender via lightweight thumbs-up email if recipient != sender
@@ -1037,7 +1098,7 @@ app.post('/api/messages/like', async (req, res) => {
           </div>
         `;
         try {
-          const mailRes = await smtpService.sendMail({
+          const mailRes = await req.smtpService.sendMail({
             to: senderEmail,
             subject: `👍 ${userName} curtiu seu e-mail: ${cleanSubject}`,
             text: `${userName} (${userKey}) curtiu com um joinha e confirmou a leitura do seu e-mail "${cleanSubject}" em ${nowFormatted}.`,
@@ -1081,13 +1142,13 @@ function getVisibleEmailTemplates(userKey) {
 }
 
 app.get('/api/email-templates', (req, res) => {
-  const userKey = getActiveUserKey();
+  const userKey = getActiveUserKey(req);
   res.json({ success: true, templates: getVisibleEmailTemplates(userKey) });
 });
 
 app.post('/api/email-templates', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const id = (req.body.id || `tpl_${Date.now()}`).trim();
     const name = String(req.body.name || '').trim();
     const subject = String(req.body.subject || '').trim();
@@ -1132,7 +1193,7 @@ app.post('/api/email-templates', (req, res) => {
 
 app.delete('/api/email-templates/:id', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const id = req.params.id;
     appConfig.emailTemplates = (appConfig.emailTemplates || []).filter(t => {
       if (t.id !== id) return true;
@@ -1149,20 +1210,23 @@ app.delete('/api/email-templates/:id', (req, res) => {
 // ========================
 // Contacts Endpoints
 // ========================
-function getActiveUserKey() {
-  return (appConfig.imap?.user || 'default').trim().toLowerCase();
+function getActiveUserKey(req) {
+  if (!req || !req.auth || !req.auth.user) {
+    throw new Error('Usuário não autenticado.');
+  }
+  return req.auth.user;
 }
 
 app.get('/api/contacts', (req, res) => {
-  const userKey = getActiveUserKey();
+  const userKey = getActiveUserKey(req);
   const list = (appConfig.contactsByUser && appConfig.contactsByUser[userKey]) || [];
   res.json({ success: true, contacts: list });
 });
 
 app.post('/api/contacts/sync', async (req, res) => {
   try {
-    const userKey = getActiveUserKey();
-    const serverContacts = await imapService.extractContactsFromServer(100);
+    const userKey = getActiveUserKey(req);
+    const serverContacts = await req.imapService.extractContactsFromServer(100);
 
     appConfig.contactsByUser = appConfig.contactsByUser || {};
     appConfig.deletedContactsByUser = appConfig.deletedContactsByUser || {};
@@ -1211,7 +1275,7 @@ app.post('/api/contacts/sync', async (req, res) => {
 
 app.post('/api/contacts', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const email = (req.body.email || '').trim().toLowerCase();
     const name = (req.body.name || '').trim();
     const phone = (req.body.phone || '').trim();
@@ -1266,7 +1330,7 @@ app.post('/api/contacts', (req, res) => {
 
 app.delete('/api/contacts', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const email = (req.query.email || '').trim().toLowerCase();
     if (!email) {
       return res.status(400).json({ success: false, error: 'E-mail não informado.' });
@@ -1293,14 +1357,14 @@ app.delete('/api/contacts', (req, res) => {
 // Contact Groups Endpoints (Grupos de Envio)
 // ========================
 app.get('/api/contact-groups', (req, res) => {
-  const userKey = getActiveUserKey();
+  const userKey = getActiveUserKey(req);
   const groups = (appConfig.contactGroupsByUser && appConfig.contactGroupsByUser[userKey]) || [];
   res.json({ success: true, groups });
 });
 
 app.post('/api/contact-groups', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const id = (req.body.id || `grp_${Date.now()}`).trim();
     const name = (req.body.name || '').trim();
     const description = (req.body.description || '').trim();
@@ -1350,7 +1414,7 @@ app.post('/api/contact-groups', (req, res) => {
 
 app.delete('/api/contact-groups/:id', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const id = req.params.id;
     appConfig.contactGroupsByUser = appConfig.contactGroupsByUser || {};
     let list = appConfig.contactGroupsByUser[userKey] || [];
@@ -1367,14 +1431,14 @@ app.delete('/api/contact-groups/:id', (req, res) => {
 // Calendar Events Endpoints
 // ========================
 app.get('/api/calendar', (req, res) => {
-  const userKey = getActiveUserKey();
+  const userKey = getActiveUserKey(req);
   const events = (appConfig.calendarByUser && appConfig.calendarByUser[userKey]) || [];
   res.json({ success: true, events });
 });
 
 app.post('/api/calendar', async (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const {
       id,
       title,
@@ -1420,7 +1484,7 @@ app.post('/api/calendar', async (req, res) => {
     saveConfigSafe(appConfig);
 
     // Optional SMTP invite notification
-    if (sendInvite && eventObj.attendees && smtpService) {
+    if (sendInvite && eventObj.attendees && req.smtpService) {
       const formattedDate = eventObj.date.split('-').reverse().join('/');
       const inviteHtml = `
         <div style="font-family: Arial, sans-serif; font-size: 14px; color: #201f1e; border-left: 4px solid ${eventObj.color}; padding-left: 14px;">
@@ -1431,7 +1495,7 @@ app.post('/api/calendar', async (req, res) => {
           ${eventObj.description ? `<p style="margin: 8px 0 0 0;">${eventObj.description}</p>` : ''}
         </div>
       `;
-      smtpService.sendMail({
+      req.smtpService.sendMail({
         to: eventObj.attendees,
         subject: `Convite: ${eventObj.title} (${formattedDate} ${eventObj.startTime})`,
         html: inviteHtml,
@@ -1447,7 +1511,7 @@ app.post('/api/calendar', async (req, res) => {
 
 app.delete('/api/calendar/:id', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const id = req.params.id;
     appConfig.calendarByUser = appConfig.calendarByUser || {};
     const list = (appConfig.calendarByUser[userKey] || []).filter(ev => ev.id !== id);
@@ -1463,14 +1527,14 @@ app.delete('/api/calendar/:id', (req, res) => {
 // To Do Tasks Endpoints
 // ========================
 app.get('/api/todos', (req, res) => {
-  const userKey = getActiveUserKey();
+  const userKey = getActiveUserKey(req);
   const todos = (appConfig.todosByUser && appConfig.todosByUser[userKey]) || [];
   res.json({ success: true, todos });
 });
 
 app.post('/api/todos', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const {
       id,
       title,
@@ -1515,7 +1579,7 @@ app.post('/api/todos', (req, res) => {
 
 app.delete('/api/todos/:id', (req, res) => {
   try {
-    const userKey = getActiveUserKey();
+    const userKey = getActiveUserKey(req);
     const id = req.params.id;
     appConfig.todosByUser = appConfig.todosByUser || {};
     const list = (appConfig.todosByUser[userKey] || []).filter(t => t.id !== id);

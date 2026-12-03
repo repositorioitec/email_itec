@@ -925,7 +925,7 @@ class ImapService {
 
   async saveDraftMessage({ to = '', cc = '', subject = '', text = '', html = '', attachments = [], previousDraftUid = null }) {
     const client = await this.getClient();
-    const user = this.config.imap?.user || 'clodoaldo.silva@itecensino.com.br';
+    const user = (this.config.imap?.user || '').trim();
 
     if (!client) {
       if (this.hasCredentials()) {
@@ -1037,11 +1037,12 @@ class ImapService {
 
     try {
       const MailComposer = require('nodemailer/lib/mail-composer');
-      const user = this.config.imap?.user || '';
+      const user = (this.config.imap?.user || '').trim();
+      const displayName = (this.config.signature?.fullName || user.split('@')[0] || user).replace(/"/g, '');
       const sentFolder = await this.findSentFolder(client);
 
       const mail = new MailComposer({
-        from: user ? `"${this.config.signature?.fullName || 'Clodoaldo Silva'}" <${user}>` : undefined,
+        from: user ? `"${displayName}" <${user}>` : undefined,
         to: to || undefined,
         cc: cc || undefined,
         bcc: bcc || undefined,

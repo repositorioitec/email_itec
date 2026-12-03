@@ -109,9 +109,9 @@
     return currentServerBootId;
   }
 
-  // Intercept fetch to attach active account credentials
+  // Intercept fetch to attach active account credentials & guard against 401 unauthenticated responses
   const originalFetch = window.fetch.bind(window);
-  window.fetch = function (input, init = {}) {
+  window.fetch = async function (input, init = {}) {
     const url = typeof input === 'string' ? input : (input && input.url) || '';
     if (url.startsWith('/api/')) {
       const activeAcc = SESSION_STORE.getActiveAccountObj();
@@ -128,7 +128,13 @@
         init.headers = headers;
       }
     }
-    return originalFetch(input, init);
+    const res = await originalFetch(input, init);
+    if (res.status === 401 && url.startsWith('/api/') && !url.startsWith('/api/auth/')) {
+      if (SESSION_STORE.getAuth() === 'true' && typeof endUserSession === 'function') {
+        endUserSession('Sessão expirada ou não autenticada. Faça login novamente.');
+      }
+    }
+    return res;
   };
 
   // State
