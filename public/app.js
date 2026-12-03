@@ -5551,6 +5551,40 @@
         openCreateFolderModal(currentFolder || 'INBOX');
       };
     }
+
+    // Collapsible Favoritos & Pastas sections (persisted in localStorage)
+    const favTitle = document.getElementById('favoritesSectionTitle');
+    const favChevron = document.getElementById('favoritesChevronIcon');
+    const applyFavoritesCollapsed = (collapsed) => {
+      if (elFavoritesList) elFavoritesList.style.display = collapsed ? 'none' : '';
+      if (favChevron) favChevron.className = collapsed ? 'fa-solid fa-chevron-right' : 'fa-solid fa-chevron-down';
+    };
+    if (favTitle && elFavoritesList) {
+      let isFavCollapsed = localStorage.getItem('outlook_favorites_collapsed') === 'true';
+      applyFavoritesCollapsed(isFavCollapsed);
+      favTitle.onclick = () => {
+        isFavCollapsed = !isFavCollapsed;
+        try { localStorage.setItem('outlook_favorites_collapsed', String(isFavCollapsed)); } catch (e) {}
+        applyFavoritesCollapsed(isFavCollapsed);
+      };
+    }
+
+    const foldersTitle = document.getElementById('foldersSectionTitle');
+    const foldersChevron = document.getElementById('foldersChevronIcon');
+    const applyFoldersCollapsed = (collapsed) => {
+      if (elFoldersList) elFoldersList.style.display = collapsed ? 'none' : '';
+      if (foldersChevron) foldersChevron.className = collapsed ? 'fa-solid fa-chevron-right' : 'fa-solid fa-chevron-down';
+    };
+    if (foldersTitle && elFoldersList) {
+      let isFoldersCollapsed = localStorage.getItem('outlook_folders_collapsed') === 'true';
+      applyFoldersCollapsed(isFoldersCollapsed);
+      foldersTitle.onclick = (e) => {
+        if (e.target.closest('#btnCreateRootFolder')) return;
+        isFoldersCollapsed = !isFoldersCollapsed;
+        try { localStorage.setItem('outlook_folders_collapsed', String(isFoldersCollapsed)); } catch (err) {}
+        applyFoldersCollapsed(isFoldersCollapsed);
+      };
+    }
     if (createFolderForm) createFolderForm.onsubmit = handleCreateFolderSubmit;
     if (btnCloseCreateFolderModal) btnCloseCreateFolderModal.onclick = closeCreateFolderModal;
     if (btnCancelCreateFolderModal) btnCancelCreateFolderModal.onclick = closeCreateFolderModal;

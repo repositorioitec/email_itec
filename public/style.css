@@ -434,6 +434,23 @@ body {
   justify-content: space-between;
 }
 
+.folder-section-title.collapsible-section-title {
+  cursor: pointer;
+  user-select: none;
+  border-radius: 4px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.folder-section-title.collapsible-section-title:hover {
+  background: #edebe9;
+  color: var(--text-primary);
+}
+
+body.dark-mode .folder-section-title.collapsible-section-title:hover {
+  background: #2a2d32;
+  color: #ffffff;
+}
+
 .folder-section-actions {
   display: flex;
   align-items: center;

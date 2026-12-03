@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Outlook Webmail - Protocolo IMAP</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-  <link rel="stylesheet" href="style.css?v=5.0.0">
+  <link rel="stylesheet" href="style.css?v=5.0.2">
 </head>
 
 <body>
@@ -141,9 +141,9 @@
     <!-- Folders Navigation Pane -->
     <nav class="folders-pane" id="foldersPane">
       <div class="folder-section">
-        <div class="folder-section-title">
+        <div class="folder-section-title collapsible-section-title" id="favoritesSectionTitle" title="Recolher ou expandir Favoritos">
           <span>Favoritos</span>
-          <i class="fa-solid fa-chevron-down" style="font-size: 10px;"></i>
+          <i class="fa-solid fa-chevron-down" id="favoritesChevronIcon" style="font-size: 10px;"></i>
         </div>
         <div id="favoritesList">
           <div class="folder-item active" data-folder="INBOX">
@@ -163,13 +163,13 @@
       </div>
 
       <div class="folder-section">
-        <div class="folder-section-title">
+        <div class="folder-section-title collapsible-section-title" id="foldersSectionTitle" title="Recolher ou expandir Pastas">
           <span>Pastas</span>
           <div class="folder-section-actions">
             <button type="button" class="folder-add-root-btn" id="btnCreateRootFolder" title="Nova pasta ou subpasta" aria-label="Nova pasta ou subpasta">
               <i class="fa-solid fa-folder-plus"></i>
             </button>
-            <i class="fa-solid fa-chevron-down" style="font-size: 10px;"></i>
+            <i class="fa-solid fa-chevron-down" id="foldersChevronIcon" style="font-size: 10px;"></i>
           </div>
         </div>
         <div id="foldersList">
@@ -1593,7 +1593,7 @@
   </div>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-  <script src="app.js?v=5.0.1"></script>
+  <script src="app.js?v=5.0.2"></script>
 </body>
 
 </html>
